@@ -554,7 +554,7 @@ class MerkezIsleyici(BaseHTTPRequestHandler):
     # yükseltme isteği HTTP düzeyinde İŞLENMEZ; soket ham TCP olarak
     # yerel WS sunucusuna bağlanıp çift yönlü aktarılır. Böylece tek
     # açık port (443) hem arayüzü hem WebSocket'i taşır.
-    WS_TUNEL_YOLLARI = {"/app/ws", "/app_ws", "/kopru", "/ws"}
+    WS_TUNEL_YOLLARI = {"/app/ws", "/app_ws", "/kopru", "/ws", "/istemci"}
 
     def _ws_yukseltme_mi(self) -> bool:
         # RFC 6455: `Upgrade: websocket` + `Connection: Upgrade`.
@@ -4528,6 +4528,12 @@ async def _ws_isle(soket) -> None:
     yol = _ws_yolu(soket)
     if yol.split("?")[0].rstrip("/") in ("/app/ws", "/app_ws"):
         await _app_ws_vekil(soket)
+        return
+    # /istemci → dış istemci kapısı: firma kullanıcısı kendi köprülerini
+    # üçüncü bir uygulamadan kullanır (bkz. mk_istemci).
+    if yol.split("?")[0].rstrip("/") == "/istemci":
+        import mk_istemci
+        await mk_istemci.istemci_ws(soket)
         return
 
     ip = None

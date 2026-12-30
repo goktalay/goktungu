@@ -74,7 +74,7 @@ class VideoKanali:
 
     __slots__ = ("ornek_id", "kamera_id", "soket", "app_es", "acilma_ts",
                  "kare_sayisi", "byte_sayisi", "dusen_kare", "son_kare_ts",
-                 "son_hata", "parca_sayisi")
+                 "son_hata", "parca_sayisi", "istemci", "kapaninca")
 
     def __init__(self, ornek_id: int, kamera_id: int):
         self.ornek_id = int(ornek_id)
@@ -88,6 +88,10 @@ class VideoKanali:
         self.parca_sayisi = 0
         self.son_kare_ts = 0.0
         self.son_hata = ""
+        # Dis istemci kanali (mk_istemci): UDP ucu yoktur, kare
+        # `istemci(veri_b64)` ile istemcinin WebSocket'ine yazilir.
+        self.istemci: Any = None
+        self.kapaninca: Any = None
 
     def ozet(self) -> dict[str, Any]:
         return {
@@ -154,12 +158,39 @@ class VideoKopruleyici:
             self._kanallar[(oid, kid)] = k
         return k.ozet(), None
 
+    def kanal_ac_istemci(self, ornek_id: int, kamera_id: int, yaz: Any,
+                         kapaninca: Any = None
+                         ) -> tuple[dict | None, str | None]:
+        """Dis istemci icin UDP ucu olmayan canli kamera kanali acar.
+
+        Sinirlar App kanallariyla ORTAKTIR (ornek basina ve genel).
+        """
+        oid, kid = int(ornek_id), int(kamera_id)
+        with self._kilit:
+            if (oid, kid) in self._kanallar:
+                return None, "Kamera kimligi kullanimda"
+            if len(self._kanallar) >= GENEL_ENUST_KANAL:
+                return None, "Merkez canlı video kanalı sınırı aşıldı"
+            if sum(1 for a in self._kanallar if a[0] == oid) \
+                    >= ORNEK_BASINA_ENUST_KANAL:
+                return None, ("Bu sunucu için eş zamanlı canlı kamera "
+                              f"sınırı aşıldı ({ORNEK_BASINA_ENUST_KANAL})")
+            k = VideoKanali(oid, kid)
+            k.istemci = yaz
+            k.kapaninca = kapaninca
+            self._kanallar[(oid, kid)] = k
+        return k.ozet(), None
+
     def kanal_kapat(self, ornek_id: int, kamera_id: int) -> bool:
         oid, kid = int(ornek_id), int(kamera_id)
         with self._kilit:
             k = self._kanallar.pop((oid, kid), None)
         if k is None:
             return False
+        if k.kapaninca is not None:
+            bildir, k.kapaninca, k.istemci = k.kapaninca, None, None
+            with contextlib.suppress(Exception):
+                bildir(oid, kid)
         if k.soket is not None:
             with contextlib.suppress(Exception):
                 k.soket.close()
@@ -184,6 +215,35 @@ class VideoKopruleyici:
         kareler normaldir).
         """
         k = self.kanal(ornek_id, kamera_id)
+        if k is not None and k.istemci is not None:
+            # Dis istemci kanali: kare base64 olarak OLDUGU GIBI aktarilir.
+            # JPEG imzasi base64'un ilk dort karakterinden denetlenir
+            # ("/9j/" = FF D8 FF); tum kareyi cozmek gerekmez.
+            if not veri_b64:
+                return 0
+            if not veri_b64.startswith("/9j/"):
+                k.dusen_kare += 1
+                k.son_hata = "Kare JPEG değil (köprü sürümü uyumsuz olabilir)"
+                return 0
+            n = len(veri_b64) * 3 // 4
+            if n > KARE_ENUST_BYTE:
+                k.dusen_kare += 1
+                k.son_hata = f"Kare çok büyük ({n} bayt); genişliği düşürün"
+                return 0
+            try:
+                k.istemci(veri_b64)
+            except Exception as e:
+                k.dusen_kare += 1
+                k.son_hata = f"{type(e).__name__}: {e}"
+                return 0
+            k.kare_sayisi += 1
+            k.byte_sayisi += n
+            k.son_kare_ts = time.time()
+            self._sayac += 1
+            if self._sayac % 500 == 0:
+                with contextlib.suppress(Exception):
+                    self.terk_edilenleri_topla()
+            return n
         if k is None or k.soket is None or k.app_es is None:
             return 0
         try:
