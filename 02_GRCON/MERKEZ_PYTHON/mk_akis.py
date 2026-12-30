@@ -109,7 +109,7 @@ class AkisKanali:
     __slots__ = ("ornek_id", "kanal_id", "soket", "port", "gcs_es",
                  "acilma_ts", "kopruden_byte", "gcsden_byte",
                  "son_kopru_ts", "son_gcs_ts", "tanim", "son_hata",
-                 "reddedilen", "beklemede")
+                 "reddedilen", "beklemede", "istemci", "kapaninca")
 
     def __init__(self, ornek_id: int, kanal_id: int, tanim: dict) -> None:
         self.ornek_id = int(ornek_id)
@@ -139,6 +139,12 @@ class AkisKanali:
         # dron paneli boş kalır, pilot "play'e bastım hiçbir şey olmadı"
         # der. Ölçülen kusurun tam olarak bu olduğu Faz 5'te görüldü.
         self.beklemede = bytearray()
+        # DIS ISTEMCI KANALI (mk_istemci): UDP ucu YOKTUR. Kopruden gelen
+        # paket `istemci(veri_b64)` ile dogrudan istemcinin WebSocket'ine
+        # yazilir. `kapaninca`, kanal baska bir nedenle (kopru ayrildi,
+        # terk zaman asimi) kapaninca istemciye haber vermek icindir.
+        self.istemci: Any = None
+        self.kapaninca: Any = None
 
     def anahtar(self) -> tuple[int, int]:
         return (self.ornek_id, self.kanal_id)
@@ -155,6 +161,7 @@ class AkisKanali:
             "son_kopru_ts": self.son_kopru_ts,
             "son_gcs_ts": self.son_gcs_ts,
             "gcs_bagli": self.gcs_es is not None,
+            "istemci": self.istemci is not None,
             "reddedilen": self.reddedilen,
             "beklemede_byte": len(self.beklemede),
             "son_hata": self.son_hata,
@@ -279,6 +286,60 @@ class AkisKopruleyici:
             self._kanallar[(oid, kid)] = k
         return k.ozet(), None
 
+    def kanal_ac_istemci(self, ornek_id: int, kanal_id: int,
+                         tanim: dict | None, yaz: Any,
+                         kapaninca: Any = None
+                         ) -> tuple[dict | None, str | None]:
+        """Dis istemci icin UDP ucu OLMAYAN kanal acar.
+
+        GCS kanalindan farki yalniz teslim yeridir: paketler yerel UDP
+        portuna degil `yaz(veri_b64)` cagrisina gider. Sinirlar (ornek
+        basina ve genel) GCS kanallariyla ORTAKTIR; ayri sayilsaydi bir
+        kopruye toplamda 32 kanal acilabilirdi.
+        """
+        oid, kid = int(ornek_id), int(kanal_id)
+        with self._kilit:
+            if (oid, kid) in self._kanallar:
+                return None, "Kanal kimligi kullanimda"
+            if len(self._kanallar) >= GENEL_ENUST_KANAL:
+                return None, "Merkez akış kanalı sınırı aşıldı"
+            if sum(1 for a in self._kanallar if a[0] == oid) \
+                    >= ORNEK_BASINA_ENUST_KANAL:
+                return None, ("Bu sunucu için eş zamanlı kanal sınırı "
+                              f"aşıldı ({ORNEK_BASINA_ENUST_KANAL})")
+            k = AkisKanali(oid, kid, tanim or {})
+            k.istemci = yaz
+            k.kapaninca = kapaninca
+            self._kanallar[(oid, kid)] = k
+        return k.ozet(), None
+
+    def istemciden_geldi(self, ornek_id: int, kanal_id: int,
+                         veri_b64: str) -> bool:
+        """Dis istemcinin yazdigi paketi kopruye iletir.
+
+        Kanal bir ISTEMCI kanali degilse paket ATILIR: aksi halde bir
+        istemci, kimligini tahmin ettigi GCS kanalina MAVLink komutu
+        yazabilirdi.
+        """
+        k = self.kanal(ornek_id, kanal_id)
+        if k is None or k.istemci is None or not veri_b64:
+            return False
+        with self._kilit:
+            gonder = self._gonderici.get(k.ornek_id)
+        if gonder is None:
+            k.son_hata = "Köprü bağlı değil"
+            return False
+        try:
+            sonuc = gonder(k.kanal_id, veri_b64)
+            if asyncio.iscoroutine(sonuc):
+                asyncio.ensure_future(sonuc)
+        except Exception as e:
+            k.son_hata = f"{type(e).__name__}: {e}"
+            return False
+        k.gcsden_byte += len(veri_b64) * 3 // 4
+        k.son_gcs_ts = time.time()
+        return True
+
     def _okuyucu_bagla(self, k: AkisKanali) -> None:
         s = k.soket
         if s is None or self._dongu is None:
@@ -307,6 +368,10 @@ class AkisKopruleyici:
             k = self._kanallar.pop((int(ornek_id), int(kanal_id)), None)
         if k is None:
             return False
+        if k.kapaninca is not None:
+            bildir, k.kapaninca, k.istemci = k.kapaninca, None, None
+            with contextlib.suppress(Exception):
+                bildir(k.ornek_id, k.kanal_id)
         s, k.soket = k.soket, None
         if s is None:
             return True
@@ -358,6 +423,21 @@ class AkisKopruleyici:
         paketleri göndermeye devam edebilir ve bu normaldir.
         """
         k = self.kanal(ornek_id, kanal_id)
+        if k is not None and k.istemci is not None:
+            # Dis istemci kanali: base64 COZULMEDEN aktarilir; iki uc da
+            # ayni kodlamayi konusur ve cozup yeniden kodlamak yalniz
+            # islemci harcar.
+            if not veri_b64:
+                return 0
+            try:
+                k.istemci(veri_b64)
+            except Exception as e:
+                k.son_hata = f"{type(e).__name__}: {e}"
+                return 0
+            n = len(veri_b64) * 3 // 4
+            k.kopruden_byte += n
+            k.son_kopru_ts = time.time()
+            return n
         if k is None or k.soket is None:
             return 0
         try:
